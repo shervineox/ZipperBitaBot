@@ -1,115 +1,117 @@
-from functools import partial
-from asyncio import get_running_loop
-from shutil import rmtree
-from pathlib import Path
-import logging
 import os
-
+import logging
+from pathlib import Path
+from shutil import rmtree
 from dotenv import load_dotenv
-from telethon import TelegramClient
-from telethon.events import NewMessage, StopPropagation
-from telethon.tl.custom import Message
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-from utils import download_files, add_to_zip
+from utils import add_to_zip
 
 load_dotenv()
 
-API_ID = os.environ['API_ID']
-API_HASH = os.environ['API_HASH']
 BOT_TOKEN = os.environ['BOT_TOKEN']
-CONC_MAX = int(os.environ.get('CONC_MAX', 3))
 STORAGE = Path('./files/')
-
-MessageEvent = NewMessage.Event | Message
 
 logging.basicConfig(
     format='[%(levelname)s/%(asctime)s] %(name)s: %(message)s',
     level=logging.INFO,
-    handlers=[
-        logging.StreamHandler(),
-    ]
+    handlers=[logging.StreamHandler()]
 )
 
-# dict to keep track of tasks for every user
-tasks: dict[int, list[int]] = {}
-
-bot = TelegramClient(
-    'quick-zip-bot', api_id=API_ID, api_hash=API_HASH
-).start(bot_token=BOT_TOKEN)
+logger = logging.getLogger(__name__)
 
 
-@bot.on(NewMessage(pattern='/add'))
-async def start_task_handler(event: MessageEvent):
-    """
-    Notifies the bot that the user is going to send the media.
-    """
-    tasks[event.sender_id] = []
-
-    await event.respond('OK, send me some files.')
-
-    raise StopPropagation
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send a message when the command /start is issued."""
+    await update.message.reply_text(
+        'Welcome to Quick Zip Bot!\n\n'
+        'Just send me any file and I\'ll convert it to a zip file instantly!'
+    )
 
 
-@bot.on(NewMessage(
-    func=lambda e: e.sender_id in tasks and e.file is not None))
-async def add_file_handler(event: MessageEvent):
-    """
-    Stores the ID of messages sended with files by this user.
-    """
-    tasks[event.sender_id].append(event.id)
-
-    raise StopPropagation
-
-
-@bot.on(NewMessage(pattern='/zip (?P<name>\w+)'))
-async def zip_handler(event: MessageEvent):
-    """
-    Zips the media of messages corresponding to the IDs saved for this user in
-    tasks. The zip filename must be provided in the command.
-    """
-    if event.sender_id not in tasks:
-        await event.respond('You must use /add first.')
-    elif not tasks[event.sender_id]:
-        await event.respond('You must send me some files first.')
-    else:
-        messages = await bot.get_messages(
-            event.sender_id, ids=tasks[event.sender_id])
-        zip_size = sum([m.file.size for m in messages])
-
-        if zip_size > 1024 * 1024 * 2000:   # zip_size > 1.95 GB approximately
-            await event.respond('Total filesize don\'t must exceed 2.0 GB.')
-        else:
-            root = STORAGE / f'{event.sender_id}/'
-            zip_name = root / (event.pattern_match['name'] + '.zip')
-
-            async for file in download_files(messages, CONC_MAX, root):
-                await get_running_loop().run_in_executor(
-                    None, partial(add_to_zip, zip_name, file))
-            
-            await event.respond('Done!', file=zip_name)
-
-            await get_running_loop().run_in_executor(
-                None, rmtree, STORAGE / str(event.sender_id))
-
-        tasks.pop(event.sender_id)
-
-    raise StopPropagation
-
-
-@bot.on(NewMessage(pattern='/cancel'))
-async def cancel_handler(event: MessageEvent):
-    """
-    Cleans the list of tasks for the user.
-    """
+async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receives a file and immediately converts it to zip."""
+    user_id = update.effective_user.id
+    
+    # Get the file
+    file_obj = None
+    file_name = None
+    
+    if update.message.document:
+        file_obj = update.message.document
+        file_name = file_obj.file_name
+    elif update.message.photo:
+        file_obj = update.message.photo[-1]  # Get largest photo
+        file_name = f'photo_{file_obj.file_id}.jpg'
+    elif update.message.video:
+        file_obj = update.message.video
+        file_name = file_obj.file_name or f'video_{file_obj.file_id}.mp4'
+    elif update.message.audio:
+        file_obj = update.message.audio
+        file_name = file_obj.file_name or f'audio_{file_obj.file_id}.mp3'
+    elif update.message.voice:
+        file_obj = update.message.voice
+        file_name = f'voice_{file_obj.file_id}.ogg'
+    
+    if not file_obj:
+        return
+    
+    await update.message.reply_text('Creating zip file...')
+    
     try:
-        tasks.pop(event.sender_id)
-    except KeyError:
-        pass
+        # Create user directory
+        user_dir = STORAGE / str(user_id)
+        user_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Get base filename without extension
+        base_name = Path(file_name).stem if file_name else 'file'
+        zip_name = f'{base_name}.zip'
+        zip_path = user_dir / zip_name
+        
+        # Download file
+        file_path = user_dir / file_name
+        telegram_file = await context.bot.get_file(file_obj.file_id)
+        await telegram_file.download_to_drive(file_path)
+        
+        # Add to zip
+        add_to_zip(zip_path, file_path)
+        
+        # Send the zip file
+        await update.message.reply_document(
+            document=open(zip_path, 'rb'),
+            filename=zip_name,
+            caption='Done!'
+        )
+        
+        # Cleanup
+        rmtree(user_dir)
+        
+    except Exception as e:
+        logger.error(f'Error creating zip: {e}')
+        await update.message.reply_text(f'Error creating zip file: {str(e)}')
+        if user_dir.exists():
+            rmtree(user_dir)
 
-    await event.respond('Canceled zip. For a new one, use /add.')
 
-    raise StopPropagation
+def main():
+    """Start the bot."""
+    # Create the Application
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    # Register handlers
+    application.add_handler(CommandHandler("start", start_command))
+    
+    # Handle files - automatically convert to zip
+    application.add_handler(MessageHandler(
+        filters.Document.ALL | filters.PHOTO | filters.VIDEO | filters.AUDIO | filters.VOICE,
+        handle_file
+    ))
+    
+    # Start the bot
+    logger.info('Bot started!')
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == '__main__':
-    bot.run_until_disconnected()
+    main()
